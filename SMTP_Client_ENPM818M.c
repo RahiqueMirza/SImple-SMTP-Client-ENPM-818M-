@@ -1,5 +1,3 @@
-//gcc SMTP_Client_ENPM818M.c -o SMTP_Client_ENPM818M -lssl -lcrypto
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,10 +6,22 @@
 #include <netdb.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <gtk/gtk.h>
+#include <time.h>
 
 #define SERVER_PORT "587"
 #define BUFFER_SIZE 1000
 #define GMAIL_SERVER "smtp.gmail.com"
+
+typedef struct {
+    GtkWidget *window;
+    GtkWidget *recipient_entry;
+    GtkWidget *subject_entry;
+    GtkWidget *message_view;
+    GtkWidget *status_label;
+    char *username;
+    char *user_app_pass;
+} AppWidgets;
 
 void send_command(int sockfd, const char *command) {
     printf("Sending command: %s", command);
@@ -66,7 +76,7 @@ int read_response_tls(SSL *ssl) {
 
 int ehlo_handler(int sockfd, SSL *ssl, int useSSL){
     char hostname[BUFFER_SIZE];
-    char ehlo_cmd[BUFFER_SIZE];
+    char ehlo_cmd[BUFFER_SIZE + 7];
 
     if (gethostname(hostname, sizeof(hostname)) != 0) {
         return 0;
@@ -166,7 +176,7 @@ SSL *starttls_handler(int sockfd) {
 int auth_handler(SSL *ssl, char *username, char *user_app_pass){
     char auth_string[BUFFER_SIZE];
     char encoded[BUFFER_SIZE];
-    char auth_cmd[BUFFER_SIZE];
+    char auth_cmd[BUFFER_SIZE + 13];
     int len = 1 + strlen(username) + 1 + strlen(user_app_pass);
 
     auth_string[0] = '\0';
@@ -215,59 +225,45 @@ int rcpt_to_handler(SSL *ssl, char *rcptTo){
     return 1;
 }
 
-int data_handler(SSL *ssl, FILE *fp){
-    char data_line[BUFFER_SIZE];
+int data_handler(SSL *ssl, char *username, char *recipient, char *subject, char *body) {
+
+    char email_data[10000];
+    char date[100];
+    time_t now = time(NULL);
+    struct tm *tm_info = localtime(&now);
+
+    strftime(date, sizeof(date), "%a, %d %b %Y %H:%M:%S %z", tm_info);
+
+    snprintf(email_data, sizeof(email_data),
+        "Date: %s\r\n"
+        "From: %s\r\n"
+        "To: %s\r\n"
+        "Subject: %s\r\n"
+        "\r\n"
+        "%s\r\n"
+        ".\r\n",
+        date, username, recipient, subject, body);
 
     send_command_tls(ssl, "DATA\r\n");
-    if(read_response_tls(ssl) != 354){
+
+    if (read_response_tls(ssl) != 354) {
         return 0;
     }
 
-    if (fp == NULL) {
+    send_command_tls(ssl, email_data);
+
+    if (read_response_tls(ssl) != 250) {
         return 0;
     }
-    while (fgets(data_line, sizeof(data_line), fp) != NULL) {
-        size_t len = strlen(data_line);
 
-        // Remove existing newline
-        while (len > 0 && (data_line[len - 1] == '\n' || data_line[len - 1] == '\r')){
-            data_line[--len] = '\0';
-        }
-
-        // Append SMTP line ending
-        data_line[len++] = '\r';
-        data_line[len++] = '\n';
-        data_line[len] = '\0';
-
-        send_command_tls(ssl, data_line);
-    }
-    // send final "." to end data transmission
-    send_command_tls(ssl, ".\r\n");
-    if(read_response_tls(ssl) != 250){
-        return 0;
-    }  
     return 1;
 }
 
-int main(int argc, char *argv[]) {
-
-    // Check that user has input their APP Password
-    if (argc != 3) {
-        fprintf(stderr, "Usage: %s ,<Username (email address)> <Gmail App Password>\n", argv[0]);
-        exit(1);
-    }
-    char buffer[BUFFER_SIZE];
-    char *mailFrom = "rahiquemirza@gmail.com";
-    char *rcptTo = "rmirza13@umd.edu";
-    char *body = "test";
-    FILE *fp;
-
-
-    char *username = argv[1];
-    char *user_app_pass = argv[2];
-
+// Activates when the send button is pressed. Connects to google server, authenticates, sets sender and recipient, sends data, then cloes connection
+int send_email(char *username, char *user_app_pass, char *recipient, char *subject, char *body){
     int sockfd = -1;
     struct addrinfo hints, *server_info, *p;
+    int failure = 0;
 
     // Configure DNS lookup
     memset(&hints, 0, sizeof(hints));
@@ -309,6 +305,7 @@ int main(int argc, char *argv[]) {
     // Check connection
     if (sockfd < 0) {
         fprintf(stderr, "Could not connect to Gmail SMTP server\n");
+        failure = 1;
         goto cleanup;
     }
 
@@ -317,18 +314,21 @@ int main(int argc, char *argv[]) {
     // Read initial SMTP greeting
     if (read_response(sockfd) != 220) {
         fprintf(stderr, "Invalid SMTP greeting\n");
+        failure = 1;
         goto cleanup;
     }
 
     // Send EHLO
     if(ehlo_handler(sockfd, NULL, 0) == 0){
         fprintf(stderr, "EHLO failed\n");
+        failure = 1;
         goto cleanup;
     }
 
     // Initialialize StartTLS
     SSL *ssl = starttls_handler(sockfd);
     if (ssl == NULL) {
+        failure = 1;
         goto cleanup;
     }
     SSL_CTX *ctx = SSL_get_SSL_CTX(ssl);
@@ -336,30 +336,34 @@ int main(int argc, char *argv[]) {
     // Send EHLO Again once TLS encryption enabled
     if(ehlo_handler(sockfd, ssl, 1) == 0){
         fprintf(stderr, "EHLO failed\n");
+        failure = 1;
         goto cleanup;
     }
 
     //Authenticate with server
     if(auth_handler(ssl, username, user_app_pass) == 0){
         fprintf(stderr, "Authentification failed\n");
+        failure = 1;
         goto cleanup;
     }
 
     // Send Sender and Recipient  
-    if(mail_from_handler(ssl, mailFrom) == 0){
+    if(mail_from_handler(ssl, username) == 0){
         fprintf(stderr, "MAIL FROM failed\n");
+        failure = 1;
         goto cleanup;
     }
 
-    if(rcpt_to_handler(ssl, rcptTo) == 0){
+    if(rcpt_to_handler(ssl, recipient) == 0){
         fprintf(stderr, "RCPT TO failed\n");
+        failure = 1;
         goto cleanup;
     }
 
     //open data file and send to server
-    fp = fopen("email.txt", "r");
-    if(data_handler(ssl, fp) == 0){
+    if(data_handler(ssl, username, recipient, subject, body) == 0){
         fprintf(stderr, "DATA failed\n");
+        failure = 1;
         goto cleanup;
     }
 
@@ -388,13 +392,181 @@ cleanup:
     if (sockfd >= 0) {
         close(sockfd);
     }
-
-    // close FILE pointer
-    if (fp != NULL) {
-        fclose(fp);
-    }
     
     printf("Cleanup complete.\n");
 
-    return 0;
+    if(failure){
+        return 0;
+    }    
+    return 1;
 }
+
+
+void send_button_handler(GtkWidget *send_button, gpointer data){
+     AppWidgets *widgets = data;
+
+    // Get recipient
+    const char *recipient = gtk_entry_get_text(GTK_ENTRY(widgets->recipient_entry));
+
+    // Get subject
+    const char *subject = gtk_entry_get_text(GTK_ENTRY(widgets->subject_entry));
+
+    // Get message body
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(widgets->message_view));
+
+    GtkTextIter start, end;
+
+    gtk_text_buffer_get_bounds(buffer, &start, &end);
+
+    char *body = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+
+    // Basic validation
+    if (strlen(recipient) == 0 ||
+        strlen(subject) == 0 ||
+        strlen(body) == 0) {
+        gtk_label_set_text(GTK_LABEL(widgets->status_label), "Please fill out all fields.");
+        g_free(body);
+        return;
+    }
+
+    gtk_label_set_text(GTK_LABEL(widgets->status_label), "Sending email...");
+
+    // Call SMTP implementation
+    int result = send_email(widgets->username, widgets->user_app_pass, (char *) recipient, (char *) subject, body);
+
+    if (result) {
+        gtk_label_set_text(GTK_LABEL(widgets->status_label), "Email sent successfully!");
+    }
+    else {
+        gtk_label_set_text(GTK_LABEL(widgets->status_label), "Failed to send email.");
+    }
+
+    g_free(body);
+}
+
+void activate(GtkApplication *app, gpointer user_data) {
+    AppWidgets *widgets = user_data;
+
+    widgets->window = gtk_application_window_new(app);
+
+    gtk_window_set_title(GTK_WINDOW(widgets->window), "SMTP Client");
+
+    gtk_window_set_default_size(GTK_WINDOW(widgets->window), 900, 600);
+
+    GtkWidget *grid = gtk_grid_new();
+    gtk_widget_set_hexpand(grid, TRUE);
+    gtk_widget_set_vexpand(grid, TRUE);
+
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 10);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
+
+    gtk_container_set_border_width(GTK_CONTAINER(grid), 20);
+
+    gtk_container_add(GTK_CONTAINER(widgets->window), grid);
+    
+    // Recipient
+    GtkWidget *recipient_label = gtk_label_new("To:");
+
+    widgets->recipient_entry = gtk_entry_new();
+
+    gtk_entry_set_placeholder_text(GTK_ENTRY(widgets->recipient_entry), "Recipient email address");
+
+    // Subject
+    GtkWidget *subject_label = gtk_label_new("Subject:");
+
+    widgets->subject_entry = gtk_entry_new();
+
+    gtk_entry_set_placeholder_text(GTK_ENTRY(widgets->subject_entry), "Email subject");
+
+    //Make both input and subject scale horizontally with window
+    gtk_widget_set_hexpand(widgets->recipient_entry, TRUE);
+    gtk_widget_set_hexpand(widgets->subject_entry, TRUE);
+
+    // Message body
+    GtkWidget *message_label = gtk_label_new("Message:");
+    gtk_widget_set_valign(message_label, GTK_ALIGN_START);
+
+    widgets->message_view = gtk_text_view_new();
+
+    //make message view scale vertically and horizontally
+    gtk_widget_set_hexpand(widgets->message_view, TRUE);
+    gtk_widget_set_vexpand(widgets->message_view, TRUE);
+
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(widgets->message_view), GTK_WRAP_WORD_CHAR);
+
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+
+    //make scrolled window scale vertically and horizontally
+    gtk_widget_set_hexpand(scroll, TRUE);
+    gtk_widget_set_vexpand(scroll, TRUE);
+
+    gtk_widget_set_size_request(scroll, -1, 300);
+
+    gtk_container_add(GTK_CONTAINER(scroll), widgets->message_view);
+    
+    // Send button
+    GtkWidget *send_button = gtk_button_new_with_label("Send Email");
+
+    // status label
+    widgets->status_label = gtk_label_new("Ready to send.");
+
+    gtk_widget_set_size_request(widgets->status_label, 180, -1);
+
+    gtk_widget_set_halign(widgets->status_label, GTK_ALIGN_START);
+
+    // Attach widgets to grid
+    gtk_grid_attach(GTK_GRID(grid), recipient_label, 0, 0, 1, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), widgets->recipient_entry, 1, 0, 1, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), subject_label, 0, 1, 1, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), widgets->subject_entry, 1, 1, 1, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), message_label, 0, 2, 1, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), scroll, 1, 2, 1, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), send_button, 1, 3, 1, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), widgets->status_label, 0, 4, 1, 1);
+
+    // Connect button callback
+    g_signal_connect(send_button, "clicked", G_CALLBACK(send_button_handler), widgets);
+
+    gtk_widget_show_all(widgets->window);
+}
+
+
+int main(int argc, char *argv[]) {
+
+    if (argc != 3) {
+        fprintf(stderr, "Usage: %s <Username> <App Password>\n", argv[0]);
+        return 1;
+    }
+
+    AppWidgets widgets = {0};
+
+    widgets.username = argv[1];
+    widgets.user_app_pass = argv[2];
+
+    GtkApplication *app =gtk_application_new("com.example.smtpclient",G_APPLICATION_DEFAULT_FLAGS);
+
+    g_signal_connect(app, "activate", G_CALLBACK(activate), &widgets);
+
+    int status = g_application_run(G_APPLICATION(app), 0, NULL);
+
+    g_object_unref(app);
+
+    return status;
+}
+
+
+
+
+
+
+
+
+
+ 
